@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 from Nagstamon.config import Server, conf
+from Nagstamon.objects import GenericHost, GenericService
 from Nagstamon.servers import create_server
 
 
@@ -167,10 +168,10 @@ class test_zabbix_api(unittest.TestCase):
     def test_check_authentication_bearer(self):
         self.server_conf.authentication = 'bearer'
         self.use_version('7.0.10')
-        params = self.check_auth({'result': {'userid': '1'}})
-        self.assertFalse(self.server.refresh_authentication)
-        self.assertIn('token', params)
-        self.assertNotIn('sessionid', params)
+        with mock.patch.object(self.server, 'api_request') as api_request:
+            self.server.check_authentication()
+        api_request.assert_not_called()
+        self.assertTrue(self.server.refresh_authentication)
 
     def get_status(self, problems, triggers, api_version='7.0.10'):
         self.use_version(api_version)
@@ -292,6 +293,115 @@ class test_zabbix_api(unittest.TestCase):
                 self.assertEqual(debug.call_count, expected_calls)
                 if debug_mode:
                     self.assertRegex(debug.call_args.kwargs['debug'], r'API problem\.get took \d+\.\d\ds')
+
+    def add_service(self, name='svc', eventid='5', hostid='10', triggerid='1', manual_close=True, host_name='Host 1'):
+        host = self.server.hosts.setdefault(host_name, GenericHost())
+        host.name = host_name
+        host.hostid = hostid
+        service = GenericService()
+        service.name = name
+        service.eventid = eventid
+        service.triggerid = triggerid
+        service.hostid = hostid
+        service.allow_manual_close = manual_close
+        host.services[triggerid] = service
+
+    def acknowledge(self, response=None, **kwargs):
+        with mock.patch.object(self.server, 'api_request', return_value=response or {'result': {}}) as api_request:
+            self.server._set_acknowledge('Host 1', 'svc', 'me', 'comment', kwargs.pop('sticky', False), False, False,
+                                         **kwargs)
+        return api_request
+
+    def test_acknowledge_skips_placeholder_events(self):
+        self.server.hosts = {}
+        self.add_service(eventid='0')
+        self.acknowledge().assert_not_called()
+
+    def test_acknowledge_sticky_with_only_unclosable_events_sends_no_empty_request(self):
+        self.server.hosts = {}
+        self.add_service(manual_close=False)
+        bodies = self.sent(self.acknowledge(sticky=True))
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(bodies[0]['params']['eventids'], ['5'])
+        self.assertEqual(bodies[0]['params']['action'] & 1, 0)
+
+    def test_acknowledge_api_error_is_raised(self):
+        self.server.hosts = {}
+        self.add_service()
+        with self.assertRaises(RuntimeError):
+            self.acknowledge({'error': {'code': -32500, 'message': 'Application error.', 'data': 'No permissions'}})
+
+    def test_acknowledge_does_not_modify_the_callers_list(self):
+        self.server.hosts = {}
+        self.add_service()
+        all_services = ['other']
+        self.acknowledge(all_services=all_services)
+        self.assertEqual(all_services, ['other'])
+
+    def downtime(self, response=None):
+        with mock.patch.object(self.server, 'api_request', return_value=response or {'result': {}}) as api_request:
+            self.server._set_downtime('Host 1', 'svc', 'me', 'comment', 1, '2026-11-26 10:00', '2026-11-26 12:00', 0, 0)
+        return api_request
+
+    def test_downtime_uses_the_host_id(self):
+        self.server.hosts = {}
+        self.add_service(hostid='42')
+        body = self.sent(self.downtime())[0]
+        self.assertEqual(body['method'], 'maintenance.create')
+        self.assertEqual(body['params']['hostids'], ['42'])
+
+    def test_downtime_api_error_is_raised_but_existing_maintenance_is_tolerated(self):
+        self.server.hosts = {}
+        self.add_service()
+        with self.assertRaises(RuntimeError):
+            self.downtime({'error': {'code': -32500, 'message': 'Application error.', 'data': 'No permissions'}})
+        self.downtime({'error': {'code': -32500, 'message': 'Application error.', 'data': 'Maintenance "x" already exists.'}})
+
+    def test_get_host_resolves_main_interface(self):
+        self.server.hosts = {}
+        self.add_service(hostid='42')
+        interfaces = [{'ip': '10.0.0.2', 'dns': '', 'useip': '1', 'main': '0'},
+                      {'ip': '10.0.0.1', 'dns': 'h1.example', 'useip': '1', 'main': '1'}]
+        with mock.patch.object(conf, 'connect_by_host', False), mock.patch.object(conf, 'connect_by_dns', False), \
+                mock.patch.object(self.server, 'api_request', return_value={'result': interfaces}) as api_request:
+            self.assertEqual(self.server.get_host('Host 1').result, '10.0.0.1')
+            self.assertEqual(self.server.get_host('unknown').result, 'unknown')
+        body = self.sent(api_request)[0]
+        self.assertEqual(body['method'], 'hostinterface.get')
+        self.assertEqual(body['params']['hostids'], ['42'])
+        self.assertEqual(api_request.call_count, 1)
+
+    def test_open_monitor_needs_a_matching_trigger(self):
+        self.server.hosts = {}
+        self.add_service()
+        with mock.patch('Nagstamon.servers.Zabbix.webbrowser_open') as webbrowser_open:
+            self.server.open_monitor('Host 1', 'unknown')
+            webbrowser_open.assert_not_called()
+            self.server.open_monitor('Host 1', 'svc')
+            self.assertIn('triggerids%5B%5D=1', webbrowser_open.call_args.args[0])
+
+    def test_api_version_is_rechecked_hourly(self):
+        self.use_version('7.0.10')
+        self.server._version_checked_at -= 4000
+        with mock.patch.object(self.server, 'set_zabbix_version') as set_zabbix_version, \
+                mock.patch.object(self.server, 'api_request', return_value={'result': []}):
+            self.server._get_status()
+            self.server._get_status()
+        set_zabbix_version.assert_called_once()
+
+    def test_trigger_with_several_hosts_gets_one_service_per_host(self):
+        hosts = [{'hostid': '10', 'host': 'h1', 'name': 'Host 1', 'status': '0', 'maintenance_status': '0',
+                  'maintenance_from': '0'},
+                 {'hostid': '11', 'host': 'h2', 'name': 'Host 2', 'status': '0', 'maintenance_status': '1',
+                  'maintenance_from': '1700000000'}]
+        self.get_status([self.problem('5', '1')], [self.trigger('1', hosts=hosts)])
+        first, second = self.server.new_hosts['Host 1'], self.server.new_hosts['Host 2']
+        self.assertEqual((first.hostid, second.hostid), ('10', '11'))
+        service_1, service_2 = first.services['1'], second.services['1']
+        self.assertIsNot(service_1, service_2)
+        self.assertEqual((service_1.host, service_1.hostid), ('Host 1', '10'))
+        self.assertEqual((service_2.host, service_2.hostid), ('Host 2', '11'))
+        self.assertTrue(service_1.scheduled_downtime and service_2.scheduled_downtime)
 
 
 if __name__ == '__main__':

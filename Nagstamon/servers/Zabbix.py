@@ -2,6 +2,7 @@
 #
 # Zabbix.py based on Checkmk Multisite.py
 import base64
+import copy
 import json
 import sys
 import time
@@ -20,6 +21,7 @@ from Nagstamon.servers.Generic import GenericServer, BearerAuth
 
 
 PARALLEL_CHUNKS = 4
+VERSION_RECHECK_SECONDS = 3600
 
 PROXY_HINT = 'If the credentials are correct, check that no proxy strips the Authorization header.'
 
@@ -140,6 +142,7 @@ class ZabbixServer(GenericServer):
 
     def _apply_api_version(self, api_version):
         self.api_version = api_version
+        self._version_checked_at = time.monotonic()
         try:
             major_minor = version.parse(api_version).release[:2]
         except (version.InvalidVersion, TypeError):
@@ -175,9 +178,13 @@ class ZabbixServer(GenericServer):
         self.refresh_authentication = False
 
     def check_authentication(self):
+        # the bearer token is installed by login(), which needs no server round trip
+        if conf.servers[self.get_name()].authentication == 'bearer':
+            self.refresh_authentication = True
+            return
         try:
-            key = 'token' if conf.servers[self.get_name()].authentication == 'bearer' else 'sessionid'
-            obj = self.generate_cgi_data('user.checkAuthentication', {key: self.auth_token, 'extend': False}, no_auth=True)
+            obj = self.generate_cgi_data('user.checkAuthentication',
+                                         {'sessionid': self.auth_token, 'extend': False}, no_auth=True)
             result = self.api_request(obj, no_auth=True)
 
             # success returns the user object, failure returns an 'error'
@@ -217,6 +224,16 @@ class ZabbixServer(GenericServer):
         except Exception as e:
             raise RuntimeError(f"Failed to set Zabbix version: {str(e)}")
 
+    def _refresh_api_version(self):
+        # Zabbix can be upgraded while Nagstamon keeps running
+        if time.monotonic() - self._version_checked_at < VERSION_RECHECK_SECONDS:
+            return
+        self._version_checked_at = time.monotonic()
+        try:
+            self.set_zabbix_version()
+        except RuntimeError:
+            pass
+
     def _get_status(self):
         """
             Get status from Zabbix Server
@@ -231,6 +248,7 @@ class ZabbixServer(GenericServer):
         # =========================================
         status_started = time.perf_counter()
         try:
+            self._refresh_api_version()
             # no opdata: Zabbix expands it per problem and problem.get becomes minutes slow with many alerts
             problem_output = ['eventid', 'objectid', 'name', 'severity', 'acknowledged', 'clock']
             if self.has_problem_suppressed:
@@ -301,20 +319,19 @@ class ZabbixServer(GenericServer):
                 service_obj.triggerid = service['triggerid']
                 service_obj.eventid = problem['eventid']
                 service_obj.allow_manual_close = str(service['manual_close']) != '0'
-                scheduled_downtime = False
+                service_obj.scheduled_downtime = any(host['maintenance_status'] == '1' for host in service['hosts'])
                 for host in service['hosts']:
-                    if host['maintenance_status'] == '1':
-                        scheduled_downtime = True
                     if host['name'] not in self.new_hosts:
                         self.new_hosts[host['name']] = GenericHost()
                         self.new_hosts[host['name']].name = host['name']
+                        self.new_hosts[host['name']].hostid = host['hostid']
                         self.new_hosts[host['name']].server = self.name
                         self.new_hosts[host['name']].status = 'UP'
                         self.new_hosts[host['name']].scheduled_downtime = host['maintenance_status'] == '1'
-                    self.new_hosts[host['name']].services[service['triggerid']] = service_obj
-                    service_obj.host = host['name']
-                    service_obj.hostid = host['hostid']
-                service_obj.scheduled_downtime = scheduled_downtime
+                    host_service = copy.copy(service_obj)
+                    host_service.host = host['name']
+                    host_service.hostid = host['hostid']
+                    self.new_hosts[host['name']].services[service['triggerid']] = host_service
             if conf.debug_mode is True:
                 self.debug(server=self.get_name(),
                            debug=f'Status fetch took {time.perf_counter() - status_started:.2f}s: '
@@ -339,6 +356,8 @@ class ZabbixServer(GenericServer):
                 if service_obj.name == service_str:
                     triggerid = service_obj.triggerid
                     break
+            if triggerid is None:
+                raise LookupError(f'no trigger found for service {service_str}')
             url = f'{self.monitor_url}/zabbix.php?action=problem.view&triggerids%5B%5D={triggerid}&filter_set=1&show_suppressed=1'
             webbrowser_open(url)
         except Exception as e:
@@ -356,9 +375,7 @@ class ZabbixServer(GenericServer):
             self.debug(server=self.get_name(), debug=f'Set Acknowledge Host: {host} Service: {service} Sticky: {sticky} persistent: {persistent} All services: {all_services}')
         eventids = set()
         unclosable_events = set()
-        if all_services is None:
-            all_services = []
-        all_services.append(service)
+        all_services = [*(all_services or []), service]
         get_host = self.hosts[host]
         # Through all Services
         for s in all_services:
@@ -366,8 +383,8 @@ class ZabbixServer(GenericServer):
             for host_service in get_host.services.values():
                 if host_service.name == s:
                     eventid = host_service.eventid
-                    # https://github.com/HenriWahl/Nagstamon/issues/826 we may have set eventid = -1 earlier if there was no associated event
-                    if eventid == -1:
+                    # https://github.com/HenriWahl/Nagstamon/issues/826 placeholder triggers have no event, '0' or -1
+                    if str(eventid) in ('-1', '0'):
                         continue
                     eventids.add(eventid)
                     if not host_service.allow_manual_close:
@@ -396,34 +413,32 @@ class ZabbixServer(GenericServer):
             if sticky and unclosable_events:
                 closable_actions = actions | 1
                 closable_events = set(e for e in eventids if e not in unclosable_events)
-                self.api_request(
-                    self.generate_cgi_data('event.acknowledge',
-                                           {
-                                               'eventids': list(closable_events),
-                                               'message': comment,
-                                               'action': closable_actions
-                                           }),
-                )
-                self.api_request(
+                if closable_events:
+                    self._unwrap(self.api_request(
+                        self.generate_cgi_data('event.acknowledge',
+                                               {
+                                                   'eventids': list(closable_events),
+                                                   'message': comment,
+                                                   'action': closable_actions
+                                               })))
+                self._unwrap(self.api_request(
                     self.generate_cgi_data('event.acknowledge',
                                            {
                                                'eventids': list(unclosable_events),
                                                'message': comment,
                                                'action': actions
-                                           }),
-                )
+                                           })))
             else:
                 if sticky:
                     actions |= 1
                 try:
-                    self.api_request(
+                    self._unwrap(self.api_request(
                         self.generate_cgi_data('event.acknowledge',
                                                {
                                                    'eventids': list(eventids),
                                                    'message': comment,
                                                    'action': actions
-                                               }),
-                    )
+                                               })))
                 except RuntimeError as e:
                     if "Incorrect user name or password or account is temporarily blocked" in str(e):
                         self.error(str(e))
@@ -438,10 +453,12 @@ class ZabbixServer(GenericServer):
             if self.hosts[hostname].services[host_service].name == service:
                 triggerid = self.hosts[hostname].services[host_service].triggerid
                 break
-        if self.hosts[hostname].hostid is None:
-            self.error("Host ID is None for " + hostname)
+        host_obj = self.hosts[hostname]
+        hostid = host_obj.hostid or next((s.hostid for s in host_obj.services.values() if s.hostid), '')
+        if not hostid:
+            self.error("Host ID is empty for " + hostname)
             return
-        hostids = [self.hosts[hostname].hostid]
+        hostids = [hostid]
 
         if fixed == 1:
             start_date = datetime.datetime.strptime(start_time, "%Y-%m-%d %H:%M")
@@ -465,10 +482,8 @@ class ZabbixServer(GenericServer):
             body['description'] = f"{body['description']}(Nagstamon): {comment}"
             body['name'] = f'{hostname}: {service}'
         try:
-            self.api_request(
-                self.generate_cgi_data('maintenance.create', body)
-            )
-        except ValueError as e:
+            self._unwrap(self.api_request(self.generate_cgi_data('maintenance.create', body)))
+        except RuntimeError as e:
             if "already exists" in str(e).lower():
                 self.debug(server=self.get_name(), debug=f"Maintanence with name {body['name']} already exists")
             else:
@@ -487,25 +502,31 @@ class ZabbixServer(GenericServer):
         if conf.connect_by_host is True:
             return Result(result=host)
 
-        ip = ""
-        address = host
+        hostid = self.hosts[host].hostid if host in self.hosts else ''
+        if not hostid:
+            return Result(result=host)
 
         try:
-            if host in self.hosts:
-                ip = self.hosts[host].address
-            if conf.debug_mode is True:
-                self.debug(server=self.get_name(), host=host, debug=f'IP of {host}: {ip}')
-
-            if conf.connect_by_dns is True:
-                try:
-                    address = socket.gethostbyaddr(ip)[0]
-                except socket.herror:
-                    address = ip
-            else:
-                address = ip
-        except ZabbixError:
+            interfaces = self._unwrap(self.api_request(
+                self.generate_cgi_data('hostinterface.get',
+                                       {'hostids': [hostid], 'output': ['ip', 'dns', 'useip', 'main']})))
+        except (ZabbixError, RuntimeError):
             result, error = self.error(sys.exc_info())
             return Result(result=result, error=error)
+
+        main = next((i for i in interfaces if str(i.get('main')) == '1'), interfaces[0] if interfaces else None)
+        if main is None:
+            return Result(result=host)
+        ip = main['ip'] if str(main.get('useip')) == '1' or not main.get('dns') else main['dns']
+        if conf.debug_mode is True:
+            self.debug(server=self.get_name(), host=host, debug=f'IP of {host}: {ip}')
+
+        address = ip
+        if conf.connect_by_dns is True:
+            try:
+                address = socket.gethostbyaddr(ip)[0]
+            except (socket.herror, socket.gaierror):
+                address = ip
 
         return Result(result=address)
 
